@@ -1,8 +1,7 @@
 # ControllerBattery
 
-[![Latest release](https://img.shields.io/github/v/release/mogelpeter/ControllerBattery?style=for-the-badge&label=Latest)](https://github.com/mogelpeter/ControllerBattery/releases/latest)
-[![Download](https://img.shields.io/badge/Download-ControllerBattery.exe-2ea44f?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery.exe)
-[![Downloads](https://img.shields.io/github/downloads/mogelpeter/ControllerBattery/total?style=for-the-badge&label=Downloads)](https://github.com/mogelpeter/ControllerBattery/releases)
+
+[![Download](https://img.shields.io/github/v/release/mogelpeter/ControllerBattery?style=for-the-badge&label=Download&logo=windows&logoColor=white&color=2ea44f)](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery.exe)
 
 Tiny Windows tray app that shows the battery level of your connected game controllers.
 
@@ -33,6 +32,10 @@ ControllerBattery.exe --autostart on|off
 See [INSTALL.md](INSTALL.md) for details.
 
 ## Updating
+
+**First start:** run `ControllerBattery.exe` from anywhere. If it isn't installed yet, it offers to install itself
+(to `%LOCALAPPDATA%\Programs\ControllerBattery`, with autostart). If an older version is installed, it offers to update
+it; if the same or a newer one is installed, it offers to start that instead.
 
 The app checks GitHub for a new release when it starts (and once a day) and shows a
 notification. Right-click the tray icon > *Update to x.y.z* downloads the new

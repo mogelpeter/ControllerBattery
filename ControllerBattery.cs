@@ -26,7 +26,7 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
 
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace ControllerBattery
 {
@@ -492,11 +492,11 @@ namespace ControllerBattery
             get { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue(ValueName) != null; }
         }
 
-        public static void Set(bool on)
+        public static void Set(bool on, string path = null)
         {
             using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
             {
-                if (on) k.SetValue(ValueName, "\"" + Application.ExecutablePath + "\"");
+                if (on) k.SetValue(ValueName, "\"" + (path ?? Application.ExecutablePath) + "\"");
                 else k.DeleteValue(ValueName, false);
             }
         }
@@ -573,6 +573,83 @@ namespace ControllerBattery
             {
                 try { if (File.Exists(nw)) File.Delete(nw); } catch { }
                 return e.Message;
+            }
+        }
+    }
+
+    // First-run install check: the exe can be started from anywhere (Downloads...). If it is not the installed copy,
+    // offer to install it, or to update/start the already installed one. Returns true if this process should exit.
+    static class Installer
+    {
+        public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\ControllerBattery"); } }
+        public static string Exe { get { return Path.Combine(Dir, "ControllerBattery.exe"); } }
+
+        static Version VersionOf(string path)
+        {
+            try { var v = new Version(System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileVersion); return new Version(v.Major, v.Minor, Math.Max(v.Build, 0)); }
+            catch { return new Version(0, 0, 0); }
+        }
+
+        static void StopInstalled()
+        {
+            int self = System.Diagnostics.Process.GetCurrentProcess().Id;
+            foreach (var p in System.Diagnostics.Process.GetProcessesByName("ControllerBattery"))
+            {
+                try
+                {
+                    if (p.Id == self) continue;
+                    if (string.Equals(p.MainModule.FileName, Exe, StringComparison.OrdinalIgnoreCase)) { p.Kill(); p.WaitForExit(5000); }
+                }
+                catch { }
+            }
+        }
+
+        static void Copy(string from)
+        {
+            Directory.CreateDirectory(Dir);
+            File.Copy(from, Exe, true);
+        }
+
+        public static bool Run()
+        {
+            string me = Application.ExecutablePath;
+            if (string.Equals(Path.GetFullPath(me), Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase)) return false;
+            const string T = "ControllerBattery";
+            Version mine = Updater.Current; mine = new Version(mine.Major, mine.Minor, mine.Build);
+            try
+            {
+                if (!File.Exists(Exe))
+                {
+                    if (MessageBox.Show("ControllerBattery is not installed yet.\nInstall version " + mine + " for your user and start it with Windows?\n\n(No = just run it from here.)",
+                        T, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return false;
+                    Copy(me); Autostart.Set(true, Exe);
+                    System.Diagnostics.Process.Start(Exe);
+                    return true;
+                }
+                Version have = VersionOf(Exe);
+                if (mine > have)
+                {
+                    if (MessageBox.Show("ControllerBattery " + have + " is installed. Update it to " + mine + "?\nThe old version is kept as ControllerBattery.exe.old.",
+                        T, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return false;
+                    StopInstalled();
+                    string old = Exe + ".old";
+                    if (File.Exists(old)) File.Delete(old);
+                    File.Move(Exe, old);
+                    try { Copy(me); }
+                    catch { File.Move(old, Exe); throw; }
+                    if (Autostart.IsEnabled) Autostart.Set(true, Exe); // repoint to the installed copy
+                    System.Diagnostics.Process.Start(Exe);
+                    return true;
+                }
+                string msg = mine == have ? "ControllerBattery " + have + " is already installed." : "A newer version (" + have + ") is already installed; this one is " + mine + ".";
+                if (MessageBox.Show(msg + "\nStart the installed one?\n\n(No = run this copy.)", T, MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return false;
+                System.Diagnostics.Process.Start(Exe);
+                return true;
+            }
+            catch (Exception e)
+            {
+                MessageBox.Show("Install failed: " + e.Message + "\nRunning from here instead.", T, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
             }
         }
     }
@@ -982,6 +1059,8 @@ namespace ControllerBattery
                 try { int pid; if (int.TryParse(args[1], out pid)) System.Diagnostics.Process.GetProcessById(pid).WaitForExit(30000); } catch { }
             }
             try { File.Delete(Application.ExecutablePath + ".new"); } catch { }
+
+            if (args.Length == 0 && Installer.Run()) return 0;
 
             bool created;
             using (new Mutex(true, @"Local\ControllerBattery", out created))

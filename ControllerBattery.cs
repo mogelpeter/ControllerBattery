@@ -12,6 +12,8 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Linq;
+using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -23,6 +25,8 @@ using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
+
+[assembly: AssemblyVersion("1.0.0.0")]
 
 namespace ControllerBattery
 {
@@ -509,6 +513,70 @@ namespace ControllerBattery
         }
     }
 
+    // Self-update from the newest GitHub release (asset: ControllerBattery.exe). The running exe is renamed to
+    // ControllerBattery.exe.old (kept for rollback), the new one takes its place and is started with --after <pid>.
+    static class Updater
+    {
+        const string Repo = "mogelpeter/ControllerBattery";
+        public static string Latest, Url; // set when a newer release exists
+
+        public static Version Current { get { return Assembly.GetExecutingAssembly().GetName().Version; } }
+        public static string CurrentText { get { Version v = Current; return v.Major + "." + v.Minor + "." + v.Build; } }
+
+        static HttpWebRequest Req(string url)
+        {
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            var r = (HttpWebRequest)WebRequest.Create(url);
+            r.UserAgent = "ControllerBattery";
+            r.Timeout = 15000;
+            return r;
+        }
+
+        // Returns true if a newer version is available (Latest/Url filled in). Null on network failure.
+        public static bool? Check()
+        {
+            try
+            {
+                string json;
+                using (var resp = Req("https://api.github.com/repos/" + Repo + "/releases/latest").GetResponse())
+                using (var rd = new StreamReader(resp.GetResponseStream())) json = rd.ReadToEnd();
+                Match tag = Regex.Match(json, @"""tag_name""\s*:\s*""v?([0-9][0-9.]*)""");
+                Match url = Regex.Match(json, @"""browser_download_url""\s*:\s*""([^""]*ControllerBattery\.exe)""");
+                if (!tag.Success || !url.Success) return false;
+                Version v = new Version(tag.Groups[1].Value);
+                if (v.Build < 0) v = new Version(v.Major, v.Minor, 0);
+                Latest = tag.Groups[1].Value; Url = url.Groups[1].Value;
+                Version cur = new Version(Current.Major, Current.Minor, Current.Build);
+                return v > cur;
+            }
+            catch { return null; }
+        }
+
+        // Downloads and swaps the exe, then starts the new one. Returns an error text or null on success.
+        public static string Install()
+        {
+            string exe = Application.ExecutablePath, nw = exe + ".new", old = exe + ".old";
+            try
+            {
+                using (var resp = Req(Url).GetResponse())
+                using (var src = resp.GetResponseStream())
+                using (var dst = File.Create(nw)) src.CopyTo(dst);
+                if (new FileInfo(nw).Length < 50000) throw new IOException("download looks incomplete");
+                if (File.Exists(old)) File.Delete(old);
+                File.Move(exe, old); // a running exe can be renamed
+                try { File.Move(nw, exe); }
+                catch { File.Move(old, exe); throw; }
+                System.Diagnostics.Process.Start(exe, "--after " + System.Diagnostics.Process.GetCurrentProcess().Id);
+                return null;
+            }
+            catch (Exception e)
+            {
+                try { if (File.Exists(nw)) File.Delete(nw); } catch { }
+                return e.Message;
+            }
+        }
+    }
+
     class TrayApp : ApplicationContext
     {
         const int SlotCount = 4;
@@ -524,6 +592,8 @@ namespace ControllerBattery
         readonly DeviceWatcher watcher;
         List<Reading> current = new List<Reading>();
         int busy;
+        readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
+        bool updateNotified;
 
         public TrayApp()
         {
@@ -538,6 +608,11 @@ namespace ControllerBattery
                 slots[i] = ni;
             }
             Apply(new List<Reading>());
+
+            updateTimer.Interval = 24 * 3600 * 1000;
+            updateTimer.Tick += delegate { CheckUpdate(false); };
+            updateTimer.Start();
+            CheckUpdate(false);
 
             poll.Interval = 10000;
             poll.Tick += delegate { Refresh(); };
@@ -640,6 +715,38 @@ namespace ControllerBattery
             }
         }
 
+        // Background check; manual = user asked (always reports a result).
+        void CheckUpdate(bool manual)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool? r = Updater.Check();
+                invoker.BeginInvoke((MethodInvoker)delegate
+                {
+                    if (r == true)
+                    {
+                        if (manual) AskUpdate();
+                        else if (!updateNotified)
+                        {
+                            updateNotified = true;
+                            slots[0].ShowBalloonTip(8000, "ControllerBattery update", "Version " + Updater.Latest + " is available (you have " + Updater.CurrentText + "). Right-click the tray icon to update.", ToolTipIcon.Info);
+                        }
+                    }
+                    else if (manual)
+                        MessageBox.Show(r == null ? "Could not reach GitHub." : "You have the newest version (" + Updater.CurrentText + ").", "ControllerBattery", MessageBoxButtons.OK, r == null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                });
+            });
+        }
+
+        void AskUpdate()
+        {
+            if (MessageBox.Show("Update ControllerBattery from " + Updater.CurrentText + " to " + Updater.Latest + "?\nThe app restarts; the old version is kept as ControllerBattery.exe.old.",
+                "ControllerBattery update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            string err = Updater.Install();
+            if (err != null) MessageBox.Show("Update failed: " + err, "ControllerBattery", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            else ExitThread();
+        }
+
         void BuildMenu()
         {
             menu.Items.Clear();
@@ -651,6 +758,9 @@ namespace ControllerBattery
             auto.Checked = Autostart.IsEnabled;
             auto.Click += delegate { Autostart.Set(!auto.Checked); };
             menu.Items.Add(auto);
+            if (Updater.Latest != null && new Version(Updater.Latest + (Updater.Latest.Split('.').Length < 3 ? ".0" : "")) > new Version(Updater.Current.Major, Updater.Current.Minor, Updater.Current.Build))
+                menu.Items.Add("Update to " + Updater.Latest, null, delegate { AskUpdate(); });
+            menu.Items.Add("Check for updates (" + Updater.CurrentText + ")", null, delegate { CheckUpdate(true); });
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
         }
 
@@ -658,6 +768,7 @@ namespace ControllerBattery
         {
             SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
             poll.Stop();
+            updateTimer.Stop();
             debounce.Stop();
             watcher.DestroyHandle();
             for (int i = 0; i < SlotCount; i++)
@@ -865,6 +976,12 @@ namespace ControllerBattery
                 Autostart.Set(args[1] == "on");
                 return 0;
             }
+
+            if (args.Length > 1 && args[0] == "--after") // started by an update: wait for the old instance
+            {
+                try { int pid; if (int.TryParse(args[1], out pid)) System.Diagnostics.Process.GetProcessById(pid).WaitForExit(30000); } catch { }
+            }
+            try { File.Delete(Application.ExecutablePath + ".new"); } catch { }
 
             bool created;
             using (new Mutex(true, @"Local\ControllerBattery", out created))

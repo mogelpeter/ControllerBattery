@@ -1,7 +1,17 @@
+<div align="center">
+
 # ControllerBattery
 
+[![Release](https://img.shields.io/github/v/release/mogelpeter/ControllerBattery?style=flat-square&color=2b6cb0)](https://github.com/mogelpeter/ControllerBattery/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/mogelpeter/ControllerBattery/total?style=flat-square&color=2f855a)](https://github.com/mogelpeter/ControllerBattery/releases)
+[![License: MIT](https://img.shields.io/github/license/mogelpeter/ControllerBattery?style=flat-square&color=718096)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-4a5568?style=flat-square)](#build)
 
-[![Download](https://img.shields.io/github/v/release/mogelpeter/ControllerBattery?style=for-the-badge&label=Download&logo=windows&logoColor=white&color=2ea44f)](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery.exe)
+[Download](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery.exe) &nbsp;|&nbsp; [Usage](#usage) &nbsp;|&nbsp; [Updating](#updating) &nbsp;|&nbsp; [Build](#build) &nbsp;|&nbsp; [License](#license)
+
+</div>
+
+---
 
 Tiny Windows tray app that shows the battery level of your connected game controllers.
 

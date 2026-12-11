@@ -6,6 +6,10 @@
 [![Downloads](https://img.shields.io/github/downloads/mogelpeter/ControllerBattery/total?style=flat-square&color=2f855a)](https://github.com/mogelpeter/ControllerBattery/releases)
 [![License: MIT](https://img.shields.io/github/license/mogelpeter/ControllerBattery?style=flat-square&color=718096)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-4a5568?style=flat-square)](#build)
+[![Status](https://img.shields.io/badge/status-stable-b7791f?style=flat-square)](#)
+[![Written in](https://img.shields.io/badge/written%20in-C%23-b7791f?style=flat-square)](#)
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/Vb48qwrg9B)
+[![Discord user](https://img.shields.io/badge/Discord-%40mogelpeter-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/Vb48qwrg9B)
 
 [Download](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery.exe) &nbsp;|&nbsp; [Usage](#usage) &nbsp;|&nbsp; [Updating](#updating) &nbsp;|&nbsp; [Build](#build) &nbsp;|&nbsp; [License](#license)
 

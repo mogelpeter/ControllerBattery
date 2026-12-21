@@ -107,15 +107,25 @@ namespace ControllerBattery
                 + "<key>RunAtLoad</key><true/>\n<key>LimitLoadToSessionType</key><string>Aqua</string>\n</dict></plist>\n";
         }
 
+        // Full path of a helper program, from the absolute PATH entries only; null if not installed. Process.Start with a
+        // bare name would also run a file of that name from the app's folder or the current directory.
+        public static string FindProgram(string name)
+        {
+            return (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+                .Where(Path.IsPathFullyQualified).Select(d => Path.Combine(d, name)).FirstOrDefault(File.Exists);
+        }
+
         static void Start(string program, params string[] args)
         {
+            program = FindProgram(program);
+            if (program == null) return;
             try
             {
                 var psi = new ProcessStartInfo(program);
                 foreach (string a in args) psi.ArgumentList.Add(a);
                 Process.Start(psi)?.Dispose();
             }
-            catch (System.ComponentModel.Win32Exception) { } // not installed
+            catch (System.ComponentModel.Win32Exception) { } // not executable
         }
 
         public static void Notify(string title, string text, bool warning)
@@ -124,8 +134,11 @@ namespace ControllerBattery
                 Start("osascript", "-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
                     "-e", "end run", "--", text, title); // "--": device names may start with "-"
             else
-                Start("notify-send", "-a", "ControllerBattery", "-i", warning ? "battery-caution" : IconFile() ?? "input-gaming", "--", title, text);
+                Start("notify-send", "-a", "ControllerBattery", "-i", warning ? "battery-caution" : IconFile() ?? "input-gaming", "--", title, EscapeMarkup(text));
         }
+
+        // Linux notification bodies may contain markup; device names must not.
+        public static string EscapeMarkup(string s) { return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;"); }
 
         public static void OpenUrl(string url) { Start(OperatingSystem.IsMacOS() ? "open" : "xdg-open", url); }
 

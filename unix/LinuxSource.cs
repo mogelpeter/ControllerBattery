@@ -123,9 +123,11 @@ namespace ControllerBattery
         // busctl is part of systemd; without it (or without BlueZ) only the kernel's batteries are shown.
         static string ManagedObjects()
         {
+            string busctl = Desktop.FindProgram("busctl");
+            if (busctl == null) return null;
             try
             {
-                var psi = new ProcessStartInfo("busctl") { RedirectStandardOutput = true, RedirectStandardError = true };
+                var psi = new ProcessStartInfo(busctl) { RedirectStandardOutput = true, RedirectStandardError = true };
                 foreach (string a in new[] { "--system", "--json=short", "--timeout=3", "call", "org.bluez", "/",
                     "org.freedesktop.DBus.ObjectManager", "GetManagedObjects" }) psi.ArgumentList.Add(a);
                 using var p = Process.Start(psi);

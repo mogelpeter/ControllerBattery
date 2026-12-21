@@ -227,6 +227,18 @@ static class Tests
             var s = new FileStore(root + "/cfg/state"); s.Set("a=b:c", 5); s.Set("a=b:c", 7);
             Eq(7, new FileStore(root + "/cfg/state").Get("a=b:c"), "file store");
             Eq(true, Desktop.DesktopEntry("/a b/100%$x").Contains("Exec=\"/a b/100%%\\\\$x\"\n"), "desktop entry quoting");
+            Eq("&lt;b&gt;A&amp;B", Desktop.EscapeMarkup("<b>A&B"), "notification markup");
+            string path = Environment.GetEnvironmentVariable("PATH"), cwd = Directory.GetCurrentDirectory();
+            try
+            {
+                Directory.CreateDirectory(root + "/bin"); File.WriteAllText(root + "/bin/cbhelper", "");
+                Directory.SetCurrentDirectory(root + "/bin");
+                Environment.SetEnvironmentVariable("PATH", "." + Path.PathSeparator + Path.PathSeparator + root);
+                Eq(null, Desktop.FindProgram("cbhelper"), "helper not taken from the current directory");
+                Environment.SetEnvironmentVariable("PATH", "." + Path.PathSeparator + root + "/bin");
+                Eq(Path.Combine(root + "/bin", "cbhelper"), Desktop.FindProgram("cbhelper"), "helper found in PATH");
+            }
+            finally { Environment.SetEnvironmentVariable("PATH", path); Directory.SetCurrentDirectory(cwd); }
             Eq(true, Desktop.LaunchAgent("/a&b").Contains("/a&amp;b<"), "plist escaping");
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }

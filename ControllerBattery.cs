@@ -1,5 +1,5 @@
-// ControllerBattery - tray icons showing game controller battery levels.
-// Sources (auto-detected, polled every 10 s and on device changes):
+// ControllerBattery (Windows) - tray icons showing game controller battery levels. Shared logic: Core.cs.
+// Sources (auto-detected, polled every 30 s and on device changes):
 //   * Sony DualSense / DualSense Edge / DualShock 4 (USB + Bluetooth) - raw HID input report, 10% steps
 //   * Bluetooth controllers that report battery to Windows (e.g. Xbox over BT) - exact %
 //   * XInput wireless controllers (Xbox wireless adapter / dongle) - 4 coarse levels
@@ -26,23 +26,8 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
 
-[assembly: AssemblyVersion("1.1.0.0")]
-
 namespace ControllerBattery
 {
-    enum ChargeState { Unknown, Discharging, Charging, Full }
-
-    class Reading
-    {
-        public string Key;
-        public string Name;
-        public string Link;
-        public int Percent = -1;   // 0-100, -1 if unknown
-        public int Level = -1;     // 0-3 coarse level (XInput), -1 if unknown
-        public ChargeState State = ChargeState.Unknown;
-        public string Note;        // reason when no value is available
-    }
-
     static class Native
     {
         public const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
@@ -76,6 +61,7 @@ namespace ControllerBattery
         [DllImport("hid.dll")] public static extern void HidD_GetHidGuid(out Guid g);
         [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_GetAttributes(SafeFileHandle h, ref HIDD_ATTRIBUTES a);
         [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_GetFeature(SafeFileHandle h, byte[] buf, int len);
+        [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_SetFeature(SafeFileHandle h, byte[] buf, int len);
         [DllImport("hid.dll", SetLastError = true)] public static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr pd);
         [DllImport("hid.dll")] public static extern bool HidD_FreePreparsedData(IntPtr pd);
         [DllImport("hid.dll")] public static extern int HidP_GetCaps(IntPtr pd, out HIDP_CAPS caps);
@@ -96,6 +82,8 @@ namespace ControllerBattery
 
         [DllImport("xinput1_4.dll")] public static extern int XInputGetState(int idx, out XINPUT_STATE s);
         [DllImport("xinput1_4.dll")] public static extern int XInputGetBatteryInformation(int idx, byte devType, out XINPUT_BATTERY_INFORMATION b);
+        // Undocumented XInputGetCapabilitiesEx (also used by SDL): 32-byte struct, vendor ID at 20, product ID at 22.
+        [DllImport("xinput1_4.dll", EntryPoint = "#108")] public static extern int XInputGetCapabilitiesEx(int one, int idx, int flags, byte[] caps);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
@@ -108,6 +96,8 @@ namespace ControllerBattery
 
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int n);
+        [DllImport("kernel32.dll")] public static extern bool AttachConsole(int pid);
 
         public static SafeFileHandle Open(string path, uint access)
         {
@@ -231,7 +221,15 @@ namespace ControllerBattery
         // BT controllers send short reports without battery until a feature report is read; done once per connection.
         static readonly HashSet<string> primed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        public static void Poll(List<Reading> list)
+        class FeatureIo : IFeatureIo
+        {
+            readonly SafeFileHandle h;
+            public FeatureIo(SafeFileHandle h) { this.h = h; }
+            public bool SetFeature(byte[] b) { return Native.HidD_SetFeature(h, b, b.Length); }
+            public bool GetFeature(byte[] b) { return Native.HidD_GetFeature(h, b, b.Length); }
+        }
+
+        public static void Poll(List<Reading> list, bool precise)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string path in Native.HidPaths())
@@ -246,22 +244,20 @@ namespace ControllerBattery
                     if (!Native.HidD_GetAttributes(h0, ref a) || a.VendorID != 0x054C) continue;
                     pid = a.ProductID;
                 }
-                bool ds5 = pid == 0x0CE6 || pid == 0x0DF2;
-                bool ds4 = pid == 0x05C4 || pid == 0x09CC || pid == 0x0BA0;
-                if (!ds5 && !ds4) continue;
+                if (!SonyProtocol.IsDualSense(pid) && !SonyProtocol.IsDualShock4(pid)) continue;
                 seen.Add(path);
-                Reading r = ReadOne(path, pid, ds5, path.ToLowerInvariant().Contains(BtHidGuid));
+                Reading r = ReadOne(path, pid, path.IndexOf(BtHidGuid, StringComparison.OrdinalIgnoreCase) >= 0, precise);
                 if (r != null) list.Add(r);
             }
             primed.IntersectWith(seen);
         }
 
-        static Reading ReadOne(string path, ushort pid, bool ds5, bool bt)
+        static Reading ReadOne(string path, ushort pid, bool bt, bool precise)
         {
             var r = new Reading();
             r.Key = path;
-            r.Name = ds5 ? (pid == 0x0DF2 ? "DualSense Edge" : "DualSense") : "DualShock 4";
-            r.Link = bt ? "Bluetooth" : (pid == 0x0BA0 ? "Wireless adapter" : "USB");
+            r.Name = SonyProtocol.NameOf(pid);
+            r.Link = bt ? "Bluetooth" : (SonyProtocol.IsDongle(pid) ? "Wireless adapter" : "USB");
 
             SafeFileHandle h = Native.Open(path, Native.GENERIC_READ | Native.GENERIC_WRITE);
             if (h.IsInvalid) { h.Dispose(); h = Native.Open(path, Native.GENERIC_READ); }
@@ -277,51 +273,30 @@ namespace ControllerBattery
                 {
                     var f = new byte[caps.FeatureReportByteLength];
                     f[0] = 0x05; // calibration report - switches the controller to full reports
-                    Native.HidD_GetFeature(h, f, f.Length);
-                    primed.Add(path);
+                    if (Native.HidD_GetFeature(h, f, f.Length)) primed.Add(path);
                 }
 
-                byte want = bt ? (ds5 ? (byte)0x31 : (byte)0x11) : (byte)0x01;
-                int off = ds5 ? (bt ? 54 : 53) : (bt ? 32 : 30);
-                var buf = new byte[Math.Max((int)caps.InputReportByteLength, off + 1)];
-                DateTime end = DateTime.UtcNow.AddMilliseconds(1500);
-                while (DateTime.UtcNow < end)
+                var buf = new byte[Math.Max((int)caps.InputReportByteLength, SonyProtocol.BtReportLength)];
+                bool fallback = false;
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                while (timer.ElapsedMilliseconds < 1500)
                 {
                     int n = Native.ReadReport(h, buf, 500);
                     if (n < 0) break;
-                    if (n <= off || buf[0] != want) continue;
+                    ParseResult p = SonyProtocol.ParseInput(r, buf, n, pid, bt);
+                    if (p == ParseResult.NoController) return null;
                     // Dongle with no controller paired: sticks read 0 instead of centred.
-                    if (pid == 0x0BA0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0 && buf[4] == 0) return null;
-                    if (ds5) ParseDualSense(r, buf[off]); else ParseDualShock4(r, buf[off]);
+                    if (p == ParseResult.Ok && SonyProtocol.IsDongle(pid) && buf[1] == 0 && buf[2] == 0 && buf[3] == 0 && buf[4] == 0) return null;
+                    if (p == ParseResult.BadChecksum) { fallback = true; continue; } // damaged in transit, or a clone without CRC
+                    if (p != ParseResult.Ok) continue;
+                    if (precise && SonyProtocol.IsDualSense(pid) && r.State == ChargeState.Discharging)
+                        r.Millivolts = SonyProtocol.ReadMillivolts(new FeatureIo(h), bt, caps.FeatureReportByteLength);
                     return r;
                 }
+                if (fallback) return r;
+                primed.Remove(path); // reconnected since the last poll: back to short reports, prime again next time
                 r.Note = "no battery data";
                 return r;
-            }
-        }
-
-        static void ParseDualSense(Reading r, byte s)
-        {
-            int level = s & 0x0F, state = s >> 4;
-            if (state == 0) { r.Percent = Math.Min(level * 10 + 5, 100); r.State = ChargeState.Discharging; }
-            else if (state == 1) { r.Percent = Math.Min(level * 10 + 5, 100); r.State = ChargeState.Charging; }
-            else if (state == 2) { r.Percent = 100; r.State = ChargeState.Full; }
-            else r.Note = "charging error";
-        }
-
-        static void ParseDualShock4(Reading r, byte s)
-        {
-            int level = s & 0x0F;
-            bool cable = (s & 0x10) != 0;
-            if (cable)
-            {
-                if (level < 10) { r.Percent = level * 10 + 5; r.State = ChargeState.Charging; }
-                else { r.Percent = 100; r.State = ChargeState.Full; }
-            }
-            else
-            {
-                r.Percent = level < 10 ? level * 10 + 5 : 100;
-                r.State = ChargeState.Discharging;
             }
         }
     }
@@ -329,14 +304,30 @@ namespace ControllerBattery
     // Bluetooth devices whose battery level Windows knows (Xbox controllers over BT, some others).
     static class BluetoothProps
     {
-        static readonly Regex NameFilter = new Regex(@"controller|gamepad|joy-?con|joystick|8bitdo", RegexOptions.IgnoreCase);
         static Native.DEVPROPKEY BatteryKey = new Native.DEVPROPKEY("104EA319-6EE2-4701-BD47-8DDBF425BBE5", 2);
         static Native.DEVPROPKEY ConnectedKey = new Native.DEVPROPKEY("83DA6326-97A6-4088-9453-A1923F573B29", 15);
         static Native.DEVPROPKEY FriendlyNameKey = new Native.DEVPROPKEY("a45c254e-df1c-4efd-8020-67d146a850e0", 14);
         static Native.DEVPROPKEY DeviceDescKey = new Native.DEVPROPKEY("a45c254e-df1c-4efd-8020-67d146a850e0", 2);
 
-        public static void Poll(List<Reading> list)
+        class Cached { public int Value = -1, Fails; public System.Diagnostics.Stopwatch Age; }
+        const int LiveMaxAgeMs = 60000; // the level changes over minutes; don't wake the radio on every poll
+        static readonly Dictionary<string, Cached> live = new Dictionary<string, Cached>();
+
+        // Failed reads (common right after connecting) are not cached but retried on the next poll.
+        static Cached Live(string id, bool force)
         {
+            Cached c;
+            if (!live.TryGetValue(id, out c)) live[id] = c = new Cached();
+            if (!force && c.Value >= 0 && c.Age.ElapsedMilliseconds < LiveMaxAgeMs) return c;
+            c.Value = Gatt.ReadBattery(id);
+            c.Fails = c.Value >= 0 ? 0 : c.Fails + 1;
+            c.Age = System.Diagnostics.Stopwatch.StartNew();
+            return c;
+        }
+
+        public static void Poll(List<Reading> list, bool force)
+        {
+            var seen = new HashSet<string>();
             foreach (string en in new[] { "BTHLE", "BTHENUM" })
                 foreach (string id in Native.DeviceIds(en))
                 {
@@ -347,16 +338,19 @@ namespace ControllerBattery
                     byte[] con = Native.GetProp(inst, ConnectedKey);
                     if (con == null || con.Length < 1 || con[0] == 0) continue;
                     string name = Native.GetPropString(inst, FriendlyNameKey) ?? Native.GetPropString(inst, DeviceDescKey);
-                    if (name == null || !NameFilter.IsMatch(name)) continue;
+                    if (!GamepadNames.Matches(name)) continue;
                     var r = new Reading();
                     r.Key = "bt:" + id;
                     r.Name = name;
                     r.Link = "Bluetooth";
                     // Windows' property is a cached copy; ask the controller itself when it's a BLE device.
-                    int live = en == "BTHLE" ? Gatt.ReadBattery(id) : -1;
-                    r.Percent = Math.Min(live >= 0 ? live : (int)bat[0], 100);
+                    Cached now = en == "BTHLE" ? Live(id, force) : null;
+                    r.Percent = Math.Min(now != null && now.Value >= 0 ? now.Value : (int)bat[0], 100);
+                    r.Provisional = now != null && now.Fails > 0 && now.Fails <= 3; // Windows' copy may be from the last session
+                    seen.Add(id);
                     list.Add(r);
                 }
+            foreach (string gone in live.Keys.Where(k => !seen.Contains(k)).ToList()) live.Remove(gone); // read fresh after a reconnect
         }
     }
 
@@ -403,31 +397,33 @@ namespace ControllerBattery
         }
     }
 
-    // Controllers on AA batteries (Xbox) report a slightly higher level after resting, so the value
-    // creeps back up (65 -> 70 the next morning). While a device isn't charging, ignore small rises;
-    // a jump of RiseThreshold or more counts as new/recharged batteries. Last value persists across restarts.
-    static class Smoother
+    class RegistryStore : IStore
     {
-        const int RiseThreshold = 15;
-        const string Key = @"Software\ControllerBattery\LastLevel";
+        const string Root = @"Software\ControllerBattery";
+        readonly string path;
+        public RegistryStore(string sub) { path = sub == null ? Root : Root + "\\" + sub; }
 
-        public static void Apply(List<Reading> list)
+        public int? Get(string name)
         {
-            try
-            {
-                using (var k = Registry.CurrentUser.CreateSubKey(Key))
-                    foreach (var r in list)
-                    {
-                        if (r.Percent < 0 || r.State != ChargeState.Unknown) continue; // only sources without charge info
-                        string name = r.Key.Replace('\\', '/');
-                        object prev = k.GetValue(name);
-                        if (prev is int && r.Percent > (int)prev && r.Percent - (int)prev < RiseThreshold)
-                            r.Percent = (int)prev;
-                        else
-                            k.SetValue(name, r.Percent, RegistryValueKind.DWord);
-                    }
-            }
+            try { using (var k = Registry.CurrentUser.OpenSubKey(path)) return k == null ? null : k.GetValue(name.Replace('\\', '/')) as int?; }
+            catch { return null; }
+        }
+
+        public void Set(string name, int value)
+        {
+            try { using (var k = Registry.CurrentUser.CreateSubKey(path)) k.SetValue(name.Replace('\\', '/'), value, RegistryValueKind.DWord); }
             catch { }
+        }
+    }
+
+    static class Settings
+    {
+        static readonly RegistryStore store = new RegistryStore(null);
+        // Refine the DualSense level with its cell voltage (see VoltageEstimator). Off by default: it uses a factory command.
+        public static bool Precise
+        {
+            get { return store.Get("PreciseDualSense") == 1; }
+            set { store.Set("PreciseDualSense", value ? 1 : 0); }
         }
     }
 
@@ -450,35 +446,55 @@ namespace ControllerBattery
                     r.Name = "Xbox controller " + (i + 1);
                     r.Link = "Wireless";
                     r.Level = Math.Min((int)b.BatteryLevel, 3);
+                    r.ProductId = ProductId(i);
                     list.Add(r);
                 }
                 catch (DllNotFoundException) { return; }
                 catch (EntryPointNotFoundException) { return; }
             }
         }
+
+        static int ProductId(int idx)
+        {
+            try
+            {
+                var caps = new byte[32];
+                return Native.XInputGetCapabilitiesEx(1, idx, 0, caps) == 0 && BitConverter.ToUInt16(caps, 20) == 0x045E
+                    ? BitConverter.ToUInt16(caps, 22) : 0;
+            }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
     }
 
     static class Collector
     {
-        public static List<Reading> Collect()
+        static readonly Smoother smoother = new Smoother(new RegistryStore("LastLevel"));
+        static readonly VoltageEstimator voltage = new VoltageEstimator(new RegistryStore("Voltage"));
+        static readonly int[] XboxBtPids = { 0x02E0, 0x02FD, 0x0B05, 0x0B0C, 0x0B13, 0x0B20, 0x0B21, 0x0B22 };
+
+        // force: ignore cached values (user asked for a refresh).
+        public static List<Reading> Collect(bool precise, bool force)
         {
             var sony = new List<Reading>();
             var bt = new List<Reading>();
             var xi = new List<Reading>();
-            try { Sony.Poll(sony); } catch { }
-            try { BluetoothProps.Poll(bt); } catch { }
+            try { Sony.Poll(sony, precise); } catch { }
+            try { BluetoothProps.Poll(bt, force); } catch { }
             try { XInput.Poll(xi); } catch { }
 
-            // Xbox controllers on Bluetooth also show up in XInput; keep the exact BT value instead.
+            // Xbox controllers on Bluetooth can also show up in XInput; keep the exact BT value instead. Match by
+            // product ID so a controller on the wireless adapter isn't dropped; unknown IDs are matched by count.
             int xboxBt = bt.Count(r => r.Name.IndexOf("xbox", StringComparison.OrdinalIgnoreCase) >= 0);
-            int drop = Math.Min(xboxBt, xi.Count);
-            xi.RemoveRange(xi.Count - drop, drop);
-            Smoother.Apply(bt);
+            var twins = xi.Where(r => XboxBtPids.Contains(r.ProductId)).Concat(xi.Where(r => r.ProductId == 0).Reverse());
+            foreach (var r in twins.Take(xboxBt).ToList()) xi.Remove(r);
+            foreach (var r in xi) r.Provisional = XboxBtPids.Contains(r.ProductId); // its Bluetooth reading isn't there yet
 
             var all = new List<Reading>();
             var keys = new HashSet<string>();
             foreach (var r in sony.Concat(bt).Concat(xi))
                 if (keys.Add(r.Key)) all.Add(r);
+            smoother.Apply(all);
+            voltage.Apply(all, precise);
             return all;
         }
     }
@@ -517,11 +533,7 @@ namespace ControllerBattery
     // ControllerBattery.exe.old (kept for rollback), the new one takes its place and is started with --after <pid>.
     static class Updater
     {
-        const string Repo = "mogelpeter/ControllerBattery";
-        public static string Latest, Url; // set when a newer release exists
-
-        public static Version Current { get { return Assembly.GetExecutingAssembly().GetName().Version; } }
-        public static string CurrentText { get { Version v = Current; return v.Major + "." + v.Minor + "." + v.Build; } }
+        public static ReleaseInfo Latest; // set when a newer release exists
 
         static HttpWebRequest Req(string url)
         {
@@ -532,36 +544,39 @@ namespace ControllerBattery
             return r;
         }
 
-        // Returns true if a newer version is available (Latest/Url filled in). Null on network failure.
+        // Returns true if a newer version is available (Latest filled in). Null on network failure.
         public static bool? Check()
         {
             try
             {
                 string json;
-                using (var resp = Req("https://api.github.com/repos/" + Repo + "/releases/latest").GetResponse())
+                using (var resp = Req(ReleaseInfo.ApiUrl).GetResponse())
                 using (var rd = new StreamReader(resp.GetResponseStream())) json = rd.ReadToEnd();
-                Match tag = Regex.Match(json, @"""tag_name""\s*:\s*""v?([0-9][0-9.]*)""");
-                Match url = Regex.Match(json, @"""browser_download_url""\s*:\s*""([^""]*ControllerBattery\.exe)""");
-                if (!tag.Success || !url.Success) return false;
-                Version v = new Version(tag.Groups[1].Value);
-                if (v.Build < 0) v = new Version(v.Major, v.Minor, 0);
-                Latest = tag.Groups[1].Value; Url = url.Groups[1].Value;
-                Version cur = new Version(Current.Major, Current.Minor, Current.Build);
-                return v > cur;
+                ReleaseInfo info = ReleaseInfo.Parse(json);
+                Latest = info != null && info.Url != null && info.IsNewer ? info : null;
+                return Latest != null;
             }
             catch { return null; }
         }
 
+        static string Sha256(string file)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            using (var f = File.OpenRead(file))
+                return BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
+        }
+
         // Downloads and swaps the exe, then starts the new one. Returns an error text or null on success.
-        public static string Install()
+        public static string Install(ReleaseInfo release)
         {
             string exe = Application.ExecutablePath, nw = exe + ".new", old = exe + ".old";
             try
             {
-                using (var resp = Req(Url).GetResponse())
+                using (var resp = Req(release.Url).GetResponse())
                 using (var src = resp.GetResponseStream())
                 using (var dst = File.Create(nw)) src.CopyTo(dst);
                 if (new FileInfo(nw).Length < 50000) throw new IOException("download looks incomplete");
+                if (release.Sha256 != null && Sha256(nw) != release.Sha256) throw new IOException("checksum mismatch");
                 if (File.Exists(old)) File.Delete(old);
                 File.Move(exe, old); // a running exe can be renamed
                 try { File.Move(nw, exe); }
@@ -615,7 +630,7 @@ namespace ControllerBattery
             string me = Application.ExecutablePath;
             if (string.Equals(Path.GetFullPath(me), Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase)) return false;
             const string T = "ControllerBattery";
-            Version mine = Updater.Current; mine = new Version(mine.Major, mine.Minor, mine.Build);
+            Version mine = ReleaseInfo.Current;
             try
             {
                 if (!File.Exists(Exe))
@@ -661,7 +676,8 @@ namespace ControllerBattery
         readonly string[] sigs = new string[SlotCount];
         readonly IntPtr[] hicons = new IntPtr[SlotCount];
         readonly List<string> order = new List<string>();
-        readonly Dictionary<string, int> warned = new Dictionary<string, int>();
+        readonly LowBatteryAlert alert = new LowBatteryAlert();
+        readonly ConnectWatcher connects = new ConnectWatcher();
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly Control invoker = new Control();
         readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer();
@@ -669,6 +685,7 @@ namespace ControllerBattery
         readonly DeviceWatcher watcher;
         List<Reading> current = new List<Reading>();
         int busy;
+        bool updating;
         readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
         bool updateNotified;
 
@@ -691,14 +708,14 @@ namespace ControllerBattery
             updateTimer.Start();
             CheckUpdate(false);
 
-            poll.Interval = 10000;
-            poll.Tick += delegate { Refresh(); };
+            poll.Interval = 30000;
+            poll.Tick += delegate { Refresh(false); };
             poll.Start();
             debounce.Interval = 1500;
-            debounce.Tick += delegate { debounce.Stop(); Refresh(); };
+            debounce.Tick += delegate { debounce.Stop(); Refresh(false); };
             watcher = new DeviceWatcher(delegate { debounce.Stop(); debounce.Start(); });
             SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
-            Refresh();
+            Refresh(false);
         }
 
         void OnPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
@@ -736,22 +753,30 @@ namespace ControllerBattery
             if (show != null) show.Invoke(sender, null);
         }
 
-        void Refresh()
+        // Runs a on the UI thread; false if the app is shutting down.
+        bool Post(Action a)
+        {
+            try { invoker.BeginInvoke(a); return true; }
+            catch (InvalidOperationException) { return false; }
+        }
+
+        void Refresh(bool force)
         {
             if (Interlocked.Exchange(ref busy, 1) == 1) return;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 List<Reading> res = null;
-                try { res = Collector.Collect(); } catch { }
-                try
+                try { res = Collector.Collect(Settings.Precise, force); } catch { }
+                Post(delegate
                 {
-                    invoker.BeginInvoke((MethodInvoker)delegate
-                    {
-                        busy = 0;
-                        if (res != null) Apply(res);
-                    });
-                }
-                catch { busy = 0; }
+                    busy = 0;
+                    if (res == null) return;
+                    Apply(res);
+                    foreach (var r in connects.Update(res))
+                        slots[Math.Min(current.IndexOf(r), SlotCount - 1)].ShowBalloonTip(5000, ConnectWatcher.Title(r), ConnectWatcher.Text(r), ToolTipIcon.None);
+                    CheckWarnings(res);
+                    if (connects.Waiting) { debounce.Stop(); debounce.Start(); }
+                });
             });
         }
 
@@ -768,28 +793,18 @@ namespace ControllerBattery
                 Reading r = i < list.Count ? list[i] : null;
                 if (r == null && i > 0) { slots[i].Visible = false; continue; }
                 SetIcon(i, r);
-                string tip = r == null ? "No controller connected" : Describe(r);
+                string tip = r == null ? "No controller connected" : r.Describe();
                 slots[i].Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
                 slots[i].Visible = true;
             }
-            CheckWarnings(list);
             PromoteNewIcons();
         }
 
         void CheckWarnings(List<Reading> list)
         {
             for (int i = 0; i < list.Count; i++)
-            {
-                Reading r = list[i];
-                int pct = r.Percent >= 0 ? r.Percent : r.Level == 0 ? 5 : r.Level == 1 ? 20 : r.Level >= 2 ? 100 : -1;
-                if (pct < 0) continue;
-                if (r.State == ChargeState.Charging || r.State == ChargeState.Full || pct > 30) { warned.Remove(r.Key); continue; }
-                int threshold = pct <= 10 ? 10 : pct <= 20 ? 20 : 101;
-                int already = warned.ContainsKey(r.Key) ? warned[r.Key] : 101;
-                if (threshold >= already) continue;
-                warned[r.Key] = threshold;
-                slots[i < SlotCount ? i : 0].ShowBalloonTip(8000, "Controller battery low", Describe(r), ToolTipIcon.Warning);
-            }
+                if (alert.ShouldWarn(list[i]))
+                    slots[i < SlotCount ? i : 0].ShowBalloonTip(8000, "Controller battery low", list[i].Describe(), ToolTipIcon.Warning);
         }
 
         // Background check; manual = user asked (always reports a result).
@@ -798,7 +813,7 @@ namespace ControllerBattery
             ThreadPool.QueueUserWorkItem(delegate
             {
                 bool? r = Updater.Check();
-                invoker.BeginInvoke((MethodInvoker)delegate
+                Post(delegate
                 {
                     if (r == true)
                     {
@@ -806,38 +821,53 @@ namespace ControllerBattery
                         else if (!updateNotified)
                         {
                             updateNotified = true;
-                            slots[0].ShowBalloonTip(8000, "ControllerBattery update", "Version " + Updater.Latest + " is available (you have " + Updater.CurrentText + "). Right-click the tray icon to update.", ToolTipIcon.Info);
+                            slots[0].ShowBalloonTip(8000, "ControllerBattery update", "Version " + Updater.Latest.Version + " is available (you have " + ReleaseInfo.Current + "). Right-click the tray icon to update.", ToolTipIcon.Info);
                         }
                     }
                     else if (manual)
-                        MessageBox.Show(r == null ? "Could not reach GitHub." : "You have the newest version (" + Updater.CurrentText + ").", "ControllerBattery", MessageBoxButtons.OK, r == null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                        MessageBox.Show(r == null ? "Could not reach GitHub." : "You have the newest version (" + ReleaseInfo.Current + ").", "ControllerBattery", MessageBoxButtons.OK, r == null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
                 });
             });
         }
 
         void AskUpdate()
         {
-            if (MessageBox.Show("Update ControllerBattery from " + Updater.CurrentText + " to " + Updater.Latest + "?\nThe app restarts; the old version is kept as ControllerBattery.exe.old.",
+            ReleaseInfo release = Updater.Latest;
+            if (release == null || updating) return;
+            if (MessageBox.Show("Update ControllerBattery from " + ReleaseInfo.Current + " to " + release.Version + "?\nThe app restarts; the old version is kept as ControllerBattery.exe.old.",
                 "ControllerBattery update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            string err = Updater.Install();
-            if (err != null) MessageBox.Show("Update failed: " + err, "ControllerBattery", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            else ExitThread();
+            updating = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err = Updater.Install(release);
+                Post(delegate
+                {
+                    updating = false;
+                    if (err != null) MessageBox.Show("Update failed: " + err, "ControllerBattery", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    else ExitThread();
+                });
+            });
         }
 
         void BuildMenu()
         {
             menu.Items.Clear();
             if (current.Count == 0) menu.Items.Add("No controller connected").Enabled = false;
-            foreach (var r in current) menu.Items.Add(Describe(r));
+            foreach (var r in current) menu.Items.Add(r.Describe() + (r.Millivolts > 0 ? " [" + (r.Millivolts / 1000.0).ToString("0.00") + " V]" : ""));
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Refresh now", null, delegate { Refresh(); });
+            menu.Items.Add("Refresh now", null, delegate { Refresh(true); });
             var auto = new ToolStripMenuItem("Start with Windows");
             auto.Checked = Autostart.IsEnabled;
             auto.Click += delegate { Autostart.Set(!auto.Checked); };
             menu.Items.Add(auto);
-            if (Updater.Latest != null && new Version(Updater.Latest + (Updater.Latest.Split('.').Length < 3 ? ".0" : "")) > new Version(Updater.Current.Major, Updater.Current.Minor, Updater.Current.Build))
-                menu.Items.Add("Update to " + Updater.Latest, null, delegate { AskUpdate(); });
-            menu.Items.Add("Check for updates (" + Updater.CurrentText + ")", null, delegate { CheckUpdate(true); });
+            var precise = new ToolStripMenuItem("Precise DualSense level (experimental)");
+            precise.ToolTipText = "Also reads the battery voltage and learns to tell the 1 % steps apart. Gets better after a discharge.";
+            precise.Checked = Settings.Precise;
+            precise.Click += delegate { Settings.Precise = !precise.Checked; Refresh(true); };
+            menu.Items.Add(precise);
+            if (Updater.Latest != null)
+                menu.Items.Add("Update to " + Updater.Latest.Version, null, delegate { AskUpdate(); });
+            menu.Items.Add("Check for updates (" + ReleaseInfo.Current + ")", null, delegate { CheckUpdate(true); });
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
         }
 
@@ -876,17 +906,6 @@ namespace ControllerBattery
             }
         }
 
-        public static string Describe(Reading r)
-        {
-            string v;
-            if (r.Percent >= 0) v = r.Percent + "%";
-            else if (r.Level >= 0) v = new[] { "empty", "low", "medium", "full" }[r.Level];
-            else v = r.Note ?? "unknown";
-            if (r.State == ChargeState.Charging) v += ", charging";
-            else if (r.State == ChargeState.Full) v += ", fully charged";
-            return r.Name + " (" + r.Link + "): " + v;
-        }
-
         static readonly FontFamily DigitFont = PickFont("Bahnschrift SemiBold SemiConden", "Bahnschrift", "Segoe UI");
 
         static FontFamily PickFont(params string[] names)
@@ -903,13 +922,6 @@ namespace ControllerBattery
                 object v = k == null ? null : k.GetValue("SystemUsesLightTheme");
                 return v is int && (int)v != 0;
             }
-        }
-
-        static int EffectivePercent(Reading r)
-        {
-            if (r == null) return -1;
-            if (r.Percent >= 0) return r.Percent;
-            return r.Level >= 0 ? new[] { 5, 25, 60, 100 }[r.Level] : -1;
         }
 
         static Color LevelColor(Reading r, int pct)
@@ -930,7 +942,7 @@ namespace ControllerBattery
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 Color fg = light ? Color.FromArgb(25, 25, 25) : Color.White;
                 Color track = Color.FromArgb(light ? 55 : 75, fg);
-                int pct = EffectivePercent(r);
+                int pct = r == null ? -1 : r.EffectivePercent;
 
                 int barH = Math.Max(3, (int)Math.Round(size / 5.5f));
                 float barY = size - barH;
@@ -1041,11 +1053,12 @@ namespace ControllerBattery
         static int Main(string[] args)
         {
             Native.SetProcessDPIAware();
-            if (args.Length > 0 && args[0] == "--once")
+            if (args.Length > 0 && args[0] == "--once") // [--precise]: also read the DualSense cell voltage
             {
-                List<Reading> list = Collector.Collect();
+                if (Native.GetStdHandle(-11) == IntPtr.Zero) Native.AttachConsole(-1); // GUI app started from a console
+                List<Reading> list = Collector.Collect(args.Contains("--precise") || Settings.Precise, true);
                 if (list.Count == 0) Console.WriteLine("No controller connected");
-                foreach (var r in list) Console.WriteLine(TrayApp.Describe(r));
+                foreach (var r in list) Console.WriteLine(r.Describe() + (r.Millivolts > 0 ? " [" + r.Millivolts + " mV]" : ""));
                 return 0;
             }
             if (args.Length > 1 && args[0] == "--autostart")

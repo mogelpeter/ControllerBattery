@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- ControllerBattery icon, original artwork: a gamepad that is also a battery, filled to its charge level. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b3a55"/><stop offset="1" stop-color="#151d2e"/></linearGradient>
+    <linearGradient id="charge" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#2fd07a"/><stop offset="1" stop-color="#a6e84a"/></linearGradient>
+    <path id="pad" d="M76 84 H180 C207 84 222 102 227 128 L236 172 C240 194 229 208 213 208 C200 208 191 200 183 188 L174 175 H82 L73 188 C65 200 56 208 43 208 C27 208 16 194 20 172 L29 128 C34 102 49 84 76 84 Z"/>
+    <clipPath id="padClip"><use href="#pad"/></clipPath>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#tile)"/>
+  <rect x="102" y="54" width="52" height="40" rx="10" fill="#eef3fb"/>
+  <use href="#pad" fill="#eef3fb"/>
+  <g clip-path="url(#padClip)"><path d="M0 132 Q32 120 64 132 T128 132 T192 132 T256 132 V256 H0 Z" fill="url(#charge)"/></g>
+  <g fill="#151d2e">
+    <path d="M71 108 h18 v15 h15 v18 h-15 v15 h-18 v-15 h-15 v-18 h15 Z"/>
+    <path d="M181 100 L152 138 H172 L163 166 L198 126 H176 Z"/>
+  </g>
+</svg>

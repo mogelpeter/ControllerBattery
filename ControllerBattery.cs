@@ -238,6 +238,7 @@ namespace ControllerBattery
             {
                 if (path.IndexOf("054c", StringComparison.OrdinalIgnoreCase) < 0) continue;
                 ushort pid;
+                string serial;
                 using (var h0 = Native.Open(path, 0))
                 {
                     if (h0.IsInvalid) continue;
@@ -245,10 +246,11 @@ namespace ControllerBattery
                     a.Size = Marshal.SizeOf(a);
                     if (!Native.HidD_GetAttributes(h0, ref a) || a.VendorID != 0x054C) continue;
                     pid = a.ProductID;
+                    serial = Native.GetSerial(h0); // works even while another app has the controller exclusively
                 }
                 if (!SonyProtocol.IsDualSense(pid) && !SonyProtocol.IsDualShock4(pid)) continue;
                 seen.Add(path);
-                Reading r = ReadOne(path, pid, path.IndexOf(BtHidGuid, StringComparison.OrdinalIgnoreCase) >= 0, precise);
+                Reading r = ReadOne(path, serial, pid, path.IndexOf(BtHidGuid, StringComparison.OrdinalIgnoreCase) >= 0, precise);
                 if (r != null) list.Add(r);
             }
             primed.IntersectWith(seen);
@@ -263,10 +265,10 @@ namespace ControllerBattery
             if (Native.HidD_GetFeature(h, f, f.Length)) primed.Add(path);
         }
 
-        static Reading ReadOne(string path, ushort pid, bool bt, bool precise)
+        static Reading ReadOne(string path, string serial, ushort pid, bool bt, bool precise)
         {
             var r = new Reading();
-            r.Key = path;
+            r.Key = serial != null ? "sony:" + serial : path;
             r.Name = SonyProtocol.NameOf(pid);
             r.Link = bt ? "Bluetooth" : (SonyProtocol.IsDongle(pid) ? "Wireless adapter" : "USB");
 
@@ -275,9 +277,6 @@ namespace ControllerBattery
             if (h.IsInvalid) { h.Dispose(); r.Note = "in use exclusively by another app"; return r; }
             using (h)
             {
-                string serial = Native.GetSerial(h);
-                if (serial != null) r.Key = "sony:" + serial;
-
                 Native.HIDP_CAPS caps;
                 if (!Native.GetCaps(h, out caps)) { r.Note = "unreadable"; return r; }
                 if (bt && !primed.Contains(path)) Prime(h, path, caps.FeatureReportByteLength);
@@ -327,20 +326,38 @@ namespace ControllerBattery
             public int Value = -1, Fails;
             public bool Settling; // just connected, the live value isn't plausible yet
             public System.Diagnostics.Stopwatch Age;
-            public readonly System.Diagnostics.Stopwatch Seen = System.Diagnostics.Stopwatch.StartNew();
+            public System.Diagnostics.Stopwatch Joined; // time since connecting, null if connected before the app started
         }
         const int LiveMaxAgeMs = 60000; // the level changes over minutes; don't wake the radio on every poll
         static readonly Dictionary<string, Cached> live = new Dictionary<string, Cached>();
 
+        // Connected controllers with the time since they connected; null before the first look.
+        static Dictionary<string, System.Diagnostics.Stopwatch> joined;
+        static readonly object joinedLock = new object();
+
+        static void Track(ICollection<string> ids)
+        {
+            lock (joinedLock)
+            {
+                bool first = joined == null;
+                if (first) joined = new Dictionary<string, System.Diagnostics.Stopwatch>();
+                foreach (string gone in joined.Keys.Where(k => !ids.Contains(k)).ToList()) joined.Remove(gone);
+                foreach (string id in ids)
+                    if (!joined.ContainsKey(id)) joined[id] = first ? null : System.Diagnostics.Stopwatch.StartNew();
+            }
+        }
+
         // Failed reads (common right after connecting) are not cached but retried on the next poll.
         static Cached Live(string id, int known, bool force)
         {
+            System.Diagnostics.Stopwatch since;
+            lock (joinedLock) joined.TryGetValue(id, out since);
             Cached c;
-            if (!live.TryGetValue(id, out c)) live[id] = c = new Cached();
+            if (!live.TryGetValue(id, out c) || c.Joined != since) live[id] = c = new Cached { Joined = since };
             if (!force && c.Value >= 0 && c.Age.ElapsedMilliseconds < LiveMaxAgeMs) return c;
             c.Value = Gatt.ReadBattery(id);
             c.Fails = c.Value >= 0 ? 0 : c.Fails + 1;
-            c.Settling = c.Value >= 0 && !FreshConnection.Trust(c.Value, known, c.Seen.ElapsedMilliseconds);
+            c.Settling = c.Value >= 0 && since != null && !FreshConnection.Trust(c.Value, known, since.ElapsedMilliseconds);
             if (c.Settling) c.Value = -1;
             c.Age = System.Diagnostics.Stopwatch.StartNew();
             return c;
@@ -348,6 +365,13 @@ namespace ControllerBattery
 
         // Connected Bluetooth controllers as one string, to notice changes. Only asks Windows, no radio traffic.
         public static string ConnectedIds()
+        {
+            List<string> ids = FindConnected();
+            Track(ids);
+            return string.Join("|", ids);
+        }
+
+        static List<string> FindConnected()
         {
             var ids = new List<string>();
             foreach (string en in new[] { "BTHLE", "BTHENUM" })
@@ -359,11 +383,12 @@ namespace ControllerBattery
                     if (con == null || con.Length < 1 || con[0] == 0) continue;
                     if (GamepadNames.Matches(Native.GetPropString(inst, FriendlyNameKey) ?? Native.GetPropString(inst, DeviceDescKey))) ids.Add(id);
                 }
-            return string.Join("|", ids);
+            return ids;
         }
 
         public static void Poll(List<Reading> list, bool force)
         {
+            Track(FindConnected());
             var seen = new HashSet<string>();
             foreach (string en in new[] { "BTHLE", "BTHENUM" })
                 foreach (string id in Native.DeviceIds(en))
@@ -509,6 +534,8 @@ namespace ControllerBattery
         static readonly VoltageEstimator voltage = new VoltageEstimator(new RegistryStore("Voltage"));
         static readonly int[] XboxBtPids = { 0x02E0, 0x02FD, 0x0B05, 0x0B0C, 0x0B13, 0x0B20, 0x0B21, 0x0B22 };
 
+        static readonly Dictionary<string, System.Diagnostics.Stopwatch> xinputSeen = new Dictionary<string, System.Diagnostics.Stopwatch>();
+
         // force: ignore cached values (user asked for a refresh).
         public static List<Reading> Collect(bool precise, bool force)
         {
@@ -524,7 +551,14 @@ namespace ControllerBattery
             int xboxBt = bt.Count(r => r.Name.IndexOf("xbox", StringComparison.OrdinalIgnoreCase) >= 0);
             var twins = xi.Where(r => XboxBtPids.Contains(r.ProductId)).Concat(xi.Where(r => r.ProductId == 0).Reverse());
             foreach (var r in twins.Take(xboxBt).ToList()) xi.Remove(r);
-            foreach (var r in xi) r.Provisional = XboxBtPids.Contains(r.ProductId); // its Bluetooth reading isn't there yet
+            // Bluetooth controllers whose exact reading isn't there yet; if it never comes, the XInput level counts.
+            foreach (string gone in xinputSeen.Keys.Where(k => !xi.Any(r => r.Key == k)).ToList()) xinputSeen.Remove(gone);
+            foreach (var r in xi)
+            {
+                System.Diagnostics.Stopwatch since;
+                if (!xinputSeen.TryGetValue(r.Key, out since)) xinputSeen[r.Key] = since = System.Diagnostics.Stopwatch.StartNew();
+                r.Provisional = XboxBtPids.Contains(r.ProductId) && since.ElapsedMilliseconds < FreshConnection.SettleMs;
+            }
 
             var all = new List<Reading>();
             var keys = new HashSet<string>();

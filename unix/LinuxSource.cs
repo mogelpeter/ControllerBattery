@@ -22,11 +22,17 @@ namespace ControllerBattery
             return Merge(kernel, bluez);
         }
 
-        // The same controller can be known to both; keep the one with an exact value, the kernel's (has charge state) first.
+        // The same controller can be known to both; keep the one with an exact value, the kernel's first. Only the kernel
+        // knows the charge state.
         public static List<Reading> Merge(List<Reading> kernel, List<Reading> bluez)
         {
-            return kernel.Concat(bluez).GroupBy(r => r.Key)
-                .Select(g => g.OrderBy(r => r.Percent >= 0 ? 0 : r.Level >= 0 ? 1 : 2).First()).ToList();
+            return kernel.Concat(bluez).GroupBy(r => r.Key).Select(g =>
+            {
+                Reading best = g.OrderBy(r => r.Percent >= 0 ? 0 : r.Level >= 0 ? 1 : 2).First();
+                if (best.State == ChargeState.Unknown) best.State = g.Select(r => r.State).FirstOrDefault(s => s != ChargeState.Unknown);
+                if (best.ProductId == 0) best.ProductId = g.Max(r => r.ProductId);
+                return best;
+            }).ToList();
         }
 
         static string Read(string file)

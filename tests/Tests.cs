@@ -185,6 +185,10 @@ static class Tests
         Eq(false, FreshConnection.Trust(50, 73, 0), "Xbox placeholder right after connecting");
         Eq(true, FreshConnection.Trust(74, 73, 5000), "real value");
         Eq(true, FreshConnection.Trust(100, 20, FreshConnection.SettleMs), "new batteries, settled");
+        var merged = LinuxSource.Merge(
+            new List<Reading> { new Reading { Key = "m", Level = 0, State = ChargeState.Charging, ProductId = 7 } },
+            new List<Reading> { new Reading { Key = "m", Percent = 15 } });
+        Eq("1 15 Charging 7", merged.Count + " " + merged[0].Percent + " " + merged[0].State + " " + merged[0].ProductId, "BlueZ level with kernel charge state");
         var xbox = new Reading { Name = "Xbox Wireless Controller", Percent = 50 };
         Eq(true, FreshConnection.IsPlaceholder(xbox, 1000), "placeholder without known level");
         Eq(false, FreshConnection.IsPlaceholder(xbox, FreshConnection.SettleMs), "really 50 %");

@@ -25,6 +25,8 @@ using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
+using Windows.Data.Xml.Dom;
+using Windows.UI.Notifications;
 
 namespace ControllerBattery
 {
@@ -252,6 +254,15 @@ namespace ControllerBattery
             primed.IntersectWith(seen);
         }
 
+        // Reading the calibration report switches a Bluetooth controller to full reports.
+        static void Prime(SafeFileHandle h, string path, int featureLength)
+        {
+            if (featureLength <= 0) return;
+            var f = new byte[featureLength];
+            f[0] = 0x05;
+            if (Native.HidD_GetFeature(h, f, f.Length)) primed.Add(path);
+        }
+
         static Reading ReadOne(string path, ushort pid, bool bt, bool precise)
         {
             var r = new Reading();
@@ -269,32 +280,34 @@ namespace ControllerBattery
 
                 Native.HIDP_CAPS caps;
                 if (!Native.GetCaps(h, out caps)) { r.Note = "unreadable"; return r; }
-                if (bt && !primed.Contains(path) && caps.FeatureReportByteLength > 0)
-                {
-                    var f = new byte[caps.FeatureReportByteLength];
-                    f[0] = 0x05; // calibration report - switches the controller to full reports
-                    if (Native.HidD_GetFeature(h, f, f.Length)) primed.Add(path);
-                }
+                if (bt && !primed.Contains(path)) Prime(h, path, caps.FeatureReportByteLength);
 
                 var buf = new byte[Math.Max((int)caps.InputReportByteLength, SonyProtocol.BtReportLength)];
-                bool fallback = false;
+                bool fallback = false, silent = true, retried = false;
                 var timer = System.Diagnostics.Stopwatch.StartNew();
                 while (timer.ElapsedMilliseconds < 1500)
                 {
                     int n = Native.ReadReport(h, buf, 500);
                     if (n < 0) break;
+                    if (n > 0) silent = false;
                     ParseResult p = SonyProtocol.ParseInput(r, buf, n, pid, bt);
                     if (p == ParseResult.NoController) return null;
                     // Dongle with no controller paired: sticks read 0 instead of centred.
                     if (p == ParseResult.Ok && SonyProtocol.IsDongle(pid) && buf[1] == 0 && buf[2] == 0 && buf[3] == 0 && buf[4] == 0) return null;
                     if (p == ParseResult.BadChecksum) { fallback = true; continue; } // damaged in transit, or a clone without CRC
-                    if (p != ParseResult.Ok) continue;
+                    if (p != ParseResult.Ok)
+                    {
+                        // Short report although already primed: the controller has reconnected since the last poll.
+                        if (bt && n > 0 && !retried) { retried = true; Prime(h, path, caps.FeatureReportByteLength); }
+                        continue;
+                    }
                     if (precise && SonyProtocol.IsDualSense(pid) && r.State == ChargeState.Discharging)
                         r.Millivolts = SonyProtocol.ReadMillivolts(new FeatureIo(h), bt, caps.FeatureReportByteLength);
                     return r;
                 }
                 if (fallback) return r;
-                primed.Remove(path); // reconnected since the last poll: back to short reports, prime again next time
+                primed.Remove(path);
+                if (bt && silent) return null; // switched off, Windows just hasn't removed the device yet
                 r.Note = "no battery data";
                 return r;
             }
@@ -309,20 +322,44 @@ namespace ControllerBattery
         static Native.DEVPROPKEY FriendlyNameKey = new Native.DEVPROPKEY("a45c254e-df1c-4efd-8020-67d146a850e0", 14);
         static Native.DEVPROPKEY DeviceDescKey = new Native.DEVPROPKEY("a45c254e-df1c-4efd-8020-67d146a850e0", 2);
 
-        class Cached { public int Value = -1, Fails; public System.Diagnostics.Stopwatch Age; }
+        class Cached
+        {
+            public int Value = -1, Fails;
+            public bool Settling; // just connected, the live value isn't plausible yet
+            public System.Diagnostics.Stopwatch Age;
+            public readonly System.Diagnostics.Stopwatch Seen = System.Diagnostics.Stopwatch.StartNew();
+        }
         const int LiveMaxAgeMs = 60000; // the level changes over minutes; don't wake the radio on every poll
         static readonly Dictionary<string, Cached> live = new Dictionary<string, Cached>();
 
         // Failed reads (common right after connecting) are not cached but retried on the next poll.
-        static Cached Live(string id, bool force)
+        static Cached Live(string id, int known, bool force)
         {
             Cached c;
             if (!live.TryGetValue(id, out c)) live[id] = c = new Cached();
             if (!force && c.Value >= 0 && c.Age.ElapsedMilliseconds < LiveMaxAgeMs) return c;
             c.Value = Gatt.ReadBattery(id);
             c.Fails = c.Value >= 0 ? 0 : c.Fails + 1;
+            c.Settling = c.Value >= 0 && !FreshConnection.Trust(c.Value, known, c.Seen.ElapsedMilliseconds);
+            if (c.Settling) c.Value = -1;
             c.Age = System.Diagnostics.Stopwatch.StartNew();
             return c;
+        }
+
+        // Connected Bluetooth controllers as one string, to notice changes. Only asks Windows, no radio traffic.
+        public static string ConnectedIds()
+        {
+            var ids = new List<string>();
+            foreach (string en in new[] { "BTHLE", "BTHENUM" })
+                foreach (string id in Native.DeviceIds(en))
+                {
+                    int inst;
+                    if (Native.CM_Locate_DevNode(out inst, id, 0) != 0) continue;
+                    byte[] con = Native.GetProp(inst, ConnectedKey);
+                    if (con == null || con.Length < 1 || con[0] == 0) continue;
+                    if (GamepadNames.Matches(Native.GetPropString(inst, FriendlyNameKey) ?? Native.GetPropString(inst, DeviceDescKey))) ids.Add(id);
+                }
+            return string.Join("|", ids);
         }
 
         public static void Poll(List<Reading> list, bool force)
@@ -344,9 +381,9 @@ namespace ControllerBattery
                     r.Name = name;
                     r.Link = "Bluetooth";
                     // Windows' property is a cached copy; ask the controller itself when it's a BLE device.
-                    Cached now = en == "BTHLE" ? Live(id, force) : null;
+                    Cached now = en == "BTHLE" ? Live(id, bat[0], force) : null;
                     r.Percent = Math.Min(now != null && now.Value >= 0 ? now.Value : (int)bat[0], 100);
-                    r.Provisional = now != null && now.Fails > 0 && now.Fails <= 3; // Windows' copy may be from the last session
+                    r.Provisional = now != null && (now.Settling || now.Fails > 0 && now.Fails <= 3); // Windows' copy may be from the last session
                     seen.Add(id);
                     list.Add(r);
                 }
@@ -669,6 +706,68 @@ namespace ControllerBattery
         }
     }
 
+    // Windows notifications under the app's own name and icon. All methods return false if Windows refuses.
+    static class Toast
+    {
+        const string AppId = "mogelpeter.ControllerBattery";
+        static bool registered;
+
+        // An app without installer/package only needs this per-user key to be a notification sender.
+        static void Register()
+        {
+            if (registered) return;
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ControllerBattery");
+            string icon = Path.Combine(dir, "icon.png");
+            Directory.CreateDirectory(dir);
+            using (var src = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.png"))
+                if (!File.Exists(icon) || new FileInfo(icon).Length != src.Length)
+                    using (var dst = File.Create(icon)) src.CopyTo(dst);
+            using (var k = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + AppId))
+            {
+                k.SetValue("DisplayName", "ControllerBattery");
+                k.SetValue("IconUri", icon);
+            }
+            registered = true;
+        }
+
+        static string Esc(string s) { return System.Security.SecurityElement.Escape(s); }
+
+        public static bool Show(Notice n)
+        {
+            Reading r = n.Reading;
+            string body;
+            if (r.EffectivePercent < 0) body = "<text>" + Esc(n.Text) + "</text>";
+            else
+            {
+                string status = r.State == ChargeState.Charging ? "Charging" : r.State == ChargeState.Full ? "Fully charged" : "Battery";
+                string value = r.Percent >= 0 ? r.Percent + "%" : r.BatteryText();
+                body = "<progress value=\"" + (r.EffectivePercent / 100.0).ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                    "\" valueStringOverride=\"" + Esc(value) + "\" status=\"" + status + "\"/>";
+            }
+            // The level is soon outdated, so it doesn't stay in the notification centre for long.
+            return Send(n.Title, body, ((uint)r.Key.GetHashCode()).ToString("x8"), TimeSpan.FromMinutes(n.Low ? 60 : 5));
+        }
+
+        public static bool Show(string title, string text) { return Send(title, "<text>" + Esc(text) + "</text>", "update", null); }
+
+        // A notification replaces the previous one with the same tag.
+        static bool Send(string title, string body, string tag, TimeSpan? lifetime)
+        {
+            try
+            {
+                Register();
+                var xml = new XmlDocument();
+                xml.LoadXml("<toast><visual><binding template=\"ToastGeneric\"><text>" + Esc(title) + "</text>" + body + "</binding></visual></toast>");
+                var toast = new ToastNotification(xml);
+                toast.Tag = tag;
+                if (lifetime.HasValue) toast.ExpirationTime = DateTimeOffset.Now + lifetime.Value;
+                ToastNotificationManager.CreateToastNotifier(AppId).Show(toast);
+                return true;
+            }
+            catch { return false; }
+        }
+    }
+
     class TrayApp : ApplicationContext
     {
         const int SlotCount = 4;
@@ -682,9 +781,12 @@ namespace ControllerBattery
         readonly Control invoker = new Control();
         readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer debounce = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer btCheck = new System.Windows.Forms.Timer();
         readonly DeviceWatcher watcher;
         List<Reading> current = new List<Reading>();
         int busy;
+        bool again; // a device change arrived during a poll
+        int followUps; // extra polls after a device change: Windows may mark a device as disconnected only later
         bool updating;
         readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
         bool updateNotified;
@@ -712,11 +814,24 @@ namespace ControllerBattery
             poll.Tick += delegate { Refresh(false); };
             poll.Start();
             debounce.Interval = 1500;
-            debounce.Tick += delegate { debounce.Stop(); Refresh(false); };
-            watcher = new DeviceWatcher(delegate { debounce.Stop(); debounce.Start(); });
+            debounce.Tick += delegate { debounce.Stop(); if (followUps > 0 && --followUps > 0) debounce.Start(); Refresh(false); };
+            watcher = new DeviceWatcher(DevicesChanged);
+            // Windows sends no device change when a Bluetooth controller is off for only a few seconds.
+            string connected = BluetoothProps.ConnectedIds();
+            btCheck.Interval = 2000;
+            btCheck.Tick += delegate
+            {
+                string now = BluetoothProps.ConnectedIds();
+                if (now == connected) return;
+                connected = now;
+                DevicesChanged();
+            };
+            btCheck.Start();
             SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
             Refresh(false);
         }
+
+        void DevicesChanged() { followUps = 4; debounce.Stop(); debounce.Start(); }
 
         void OnPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
         {
@@ -762,7 +877,8 @@ namespace ControllerBattery
 
         void Refresh(bool force)
         {
-            if (Interlocked.Exchange(ref busy, 1) == 1) return;
+            if (Interlocked.Exchange(ref busy, 1) == 1) { again = true; return; }
+            again = false;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 List<Reading> res = null;
@@ -770,12 +886,11 @@ namespace ControllerBattery
                 Post(delegate
                 {
                     busy = 0;
-                    if (res == null) return;
+                    if (res == null) { if (again) { debounce.Stop(); debounce.Start(); } return; }
                     Apply(res);
-                    foreach (var r in connects.Update(res))
-                        slots[Math.Min(current.IndexOf(r), SlotCount - 1)].ShowBalloonTip(5000, ConnectWatcher.Title(r), ConnectWatcher.Text(r), ToolTipIcon.None);
-                    CheckWarnings(res);
-                    if (connects.Waiting) { debounce.Stop(); debounce.Start(); }
+                    foreach (var n in Notice.Collect(res, connects, alert))
+                        if (!Toast.Show(n)) slots[0].ShowBalloonTip(5000, n.Title, n.Text, n.Low ? ToolTipIcon.Warning : ToolTipIcon.None);
+                    if (connects.Waiting || again) { debounce.Stop(); debounce.Start(); }
                 });
             });
         }
@@ -800,13 +915,6 @@ namespace ControllerBattery
             PromoteNewIcons();
         }
 
-        void CheckWarnings(List<Reading> list)
-        {
-            for (int i = 0; i < list.Count; i++)
-                if (alert.ShouldWarn(list[i]))
-                    slots[i < SlotCount ? i : 0].ShowBalloonTip(8000, "Controller battery low", list[i].Describe(), ToolTipIcon.Warning);
-        }
-
         // Background check; manual = user asked (always reports a result).
         void CheckUpdate(bool manual)
         {
@@ -821,7 +929,8 @@ namespace ControllerBattery
                         else if (!updateNotified)
                         {
                             updateNotified = true;
-                            slots[0].ShowBalloonTip(8000, "ControllerBattery update", "Version " + Updater.Latest.Version + " is available (you have " + ReleaseInfo.Current + "). Right-click the tray icon to update.", ToolTipIcon.Info);
+                            string title = "Version " + Updater.Latest.Version + " is available", text = "Right-click the tray icon to update.";
+                            if (!Toast.Show(title, text)) slots[0].ShowBalloonTip(8000, title, text, ToolTipIcon.Info);
                         }
                     }
                     else if (manual)
@@ -875,6 +984,7 @@ namespace ControllerBattery
         {
             SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
             poll.Stop();
+            btCheck.Stop();
             updateTimer.Stop();
             debounce.Stop();
             watcher.DestroyHandle();

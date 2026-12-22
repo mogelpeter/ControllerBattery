@@ -157,21 +157,38 @@ static class Tests
     static void Connecting()
     {
         var w = new ConnectWatcher();
-        Func<Reading[], string> run = l => string.Join("|", w.Update(l.ToList()).Select(r => ConnectWatcher.Title(r) + " " + ConnectWatcher.Text(r)));
+        Func<Reading[], string> run = l => string.Join("|", Notice.Collect(l.ToList(), w, new LowBatteryAlert()).Where(n => n.Connected).Select(n => n.Title + ": " + n.Text));
         Func<string, int, Reading> pad = (key, pct) => new Reading { Key = key, Name = "DualSense", Link = "Bluetooth", Percent = pct };
         Eq("", run(new[] { pad("a", 50) }), "already connected at start");
-        Eq("DualSense connected successfully. 75%", run(new[] { pad("a", 50), pad("b", 75) }), "new controller");
+        Eq("DualSense connected: 75%", run(new[] { pad("a", 50), pad("b", 75) }), "new controller");
         Eq("", run(new[] { pad("a", 50), pad("b", 65) }), "reported once");
         run(new Reading[0]);
         Eq("", run(new[] { pad("a", -1) }), "waits for a value");
         Eq(true, w.Waiting, "waiting");
-        Eq("DualSense connected successfully. 45%", run(new[] { pad("a", 45) }), "reconnect, value arrived");
+        Eq("DualSense connected: 45%", run(new[] { pad("a", 45) }), "reconnect, value arrived");
         Eq(false, w.Waiting, "done waiting");
         var twin = pad("xinput:0", 60); twin.Provisional = true;
         Eq("", run(new[] { pad("a", 45), twin }), "XInput copy is held back");
-        Eq("DualSense connected successfully. 69%", run(new[] { pad("a", 45), pad("bt", 69) }), "only the Bluetooth reading is reported");
+        Eq("DualSense connected: 69%", run(new[] { pad("a", 45), pad("bt", 69) }), "only the Bluetooth reading is reported");
         for (int i = 0; i < 3; i++) Eq("", run(new[] { pad("c", -1) }), "no value " + i);
-        Eq("DualSense connected successfully. Battery level unknown", run(new[] { pad("c", -1) }), "gives up waiting");
+        Eq("DualSense connected: Battery level unknown", run(new[] { pad("c", -1) }), "gives up waiting");
+
+        var w2 = new ConnectWatcher(); var alert = new LowBatteryAlert();
+        Func<Reading[], string> all = l => string.Join("|", Notice.Collect(l.ToList(), w2, alert).Select(n => n.Title));
+        Eq("", all(new Reading[0]), "nothing there");
+        var early = pad("x", 15); early.Provisional = true;
+        for (int i = 0; i < 9; i++) Eq("", all(new[] { early }), "provisional value is held back, no low warning " + i);
+        Eq("DualSense connected, battery low", all(new[] { pad("x", 15) }), "connected and low in one notification");
+        Eq("DualSense battery low", all(new[] { pad("x", 10) }), "low later on");
+        Eq("", all(new[] { pad("x", 10) }), "nothing new");
+
+        Eq(false, FreshConnection.Trust(50, 73, 0), "Xbox placeholder right after connecting");
+        Eq(true, FreshConnection.Trust(74, 73, 5000), "real value");
+        Eq(true, FreshConnection.Trust(100, 20, FreshConnection.SettleMs), "new batteries, settled");
+        var xbox = new Reading { Name = "Xbox Wireless Controller", Percent = 50 };
+        Eq(true, FreshConnection.IsPlaceholder(xbox, 1000), "placeholder without known level");
+        Eq(false, FreshConnection.IsPlaceholder(xbox, FreshConnection.SettleMs), "really 50 %");
+        Eq(false, FreshConnection.IsPlaceholder(pad("y", 50), 0), "not an Xbox controller");
     }
 
     static void Release()

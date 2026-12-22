@@ -21,6 +21,8 @@ namespace ControllerBattery
         static readonly Smoother smoother = new Smoother(store);
         static readonly VoltageEstimator voltage = new VoltageEstimator(store);
 
+        static readonly Dictionary<string, System.Diagnostics.Stopwatch> seen = new Dictionary<string, System.Diagnostics.Stopwatch>();
+
         public static bool Precise
         {
             get { return store.Get("precise") == 1; }
@@ -31,6 +33,12 @@ namespace ControllerBattery
         public static List<Reading> Collect(bool precise)
         {
             var list = OperatingSystem.IsMacOS() ? MacSource.Collect() : LinuxSource.Collect(precise);
+            foreach (string gone in seen.Keys.Where(k => !list.Any(r => r.Key == k)).ToList()) seen.Remove(gone);
+            foreach (var r in list)
+            {
+                if (!seen.TryGetValue(r.Key, out var since)) seen[r.Key] = since = System.Diagnostics.Stopwatch.StartNew();
+                if (FreshConnection.IsPlaceholder(r, since.ElapsedMilliseconds)) r.Provisional = true;
+            }
             smoother.Apply(list);
             voltage.Apply(list, precise);
             return list;
@@ -52,7 +60,7 @@ namespace ControllerBattery
         FileSystemWatcher devices; // Linux: notices connected and removed controllers at once
         ReleaseInfo update;
         string menuSig;
-        bool busy, updateNotified;
+        bool busy, again, updateNotified; // again: a device change arrived during a poll
 
         public override void OnFrameworkInitializationCompleted()
         {
@@ -89,20 +97,19 @@ namespace ControllerBattery
 
         async void Refresh()
         {
-            if (busy) return;
+            if (busy) { again = true; return; }
             busy = true;
+            again = false;
             try
             {
                 bool precise = Collector.Precise;
                 var list = OperatingSystem.IsMacOS() ? Collector.Collect(precise) : await Task.Run(() => Collector.Collect(precise));
                 Apply(list);
-                foreach (var r in connects.Update(list)) Desktop.Notify(ConnectWatcher.Title(r), ConnectWatcher.Text(r), false);
-                foreach (var r in list)
-                    if (alert.ShouldWarn(r)) Desktop.Notify("Controller battery low", r.Describe(), true);
-                if (connects.Waiting) RefreshSoon();
+                foreach (var n in Notice.Collect(list, connects, alert)) Desktop.Notify(n.Title, n.Text, n.Low);
             }
             catch (Exception e) { Console.Error.WriteLine("Refresh failed: " + e.Message); } // keep the tray alive, retry on the next tick
             finally { busy = false; }
+            if (connects.Waiting || again) RefreshSoon();
         }
 
         void Apply(List<Reading> list)
@@ -192,7 +199,7 @@ namespace ControllerBattery
             if (update != null && (manual || !updateNotified))
             {
                 updateNotified = true;
-                Desktop.Notify("ControllerBattery update", "Version " + update.Version + " is available (you have " + ReleaseInfo.Current + ").", false);
+                Desktop.Notify("ControllerBattery", "Version " + update.Version + " is available.", false);
             }
             else if (manual)
                 Desktop.Notify("ControllerBattery", info == null ? "Could not reach GitHub." : "You have the newest version (" + ReleaseInfo.Current + ").", false);

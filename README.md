@@ -9,7 +9,9 @@
 [![License: MIT](https://img.shields.io/github/license/mogelpeter/ControllerBattery?style=flat-square&color=718096)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-4a5568?style=flat-square)](#build)
 
-[Download](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery.exe) &nbsp;|&nbsp; [Usage](#usage) &nbsp;|&nbsp; [Updating](#updating) &nbsp;|&nbsp; [Build](#build) &nbsp;|&nbsp; [License](#license)
+Download: [Windows](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery.exe),
+[Linux](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery-linux-x64.tar.gz),
+[macOS](https://github.com/mogelpeter/ControllerBattery/releases/latest/download/ControllerBattery-osx-arm64.tar.gz) &nbsp;|&nbsp; [Usage](#usage) &nbsp;|&nbsp; [Updating](#updating) &nbsp;|&nbsp; [Build](#build) &nbsp;|&nbsp; [License](#license)
 
 </div>
 
@@ -17,12 +19,15 @@
 
 Tiny tray app that shows the battery level of your connected game controllers.
 
-| | Windows 10/11 | Linux | macOS 11+ (untested) |
+| | Windows 10/11 | Linux | macOS 14+ |
 |---|---|---|---|
 | **DualSense / Edge / DualShock 4** | HID reports, 10% steps | kernel driver, 10% steps | GameController framework |
 | **Xbox, Bluetooth LE** | GATT battery service, exact % | BlueZ, exact % | GameController framework |
 | **Xbox wireless adapter** | XInput, 4 levels | `xone` driver, 4 levels | - |
 | **Others** | if Windows knows the level | if the kernel or BlueZ knows it | if macOS knows it |
+
+The macOS version is built and started on macOS (GitHub runner) for every release, but has not been tried with a controller yet.
+[Feedback](https://github.com/mogelpeter/ControllerBattery/issues) is welcome.
 
 A notification appears when a controller connects (name and battery level) and when a battery drops to 20% and 10%.
 
@@ -81,9 +86,9 @@ notification. Right-click the tray icon > *Update to x.y.z* downloads the new
 The previous version stays next to it as `ControllerBattery.exe.old`; to roll back, close the
 app and rename that file back to `ControllerBattery.exe`.
 
-Releasing: bump the version in `Core.cs`, run `build.bat`, then
-`gh release create vX.Y.Z ControllerBattery.exe` plus a `ControllerBattery-<system>.tar.gz` for each
-Linux/macOS system, packed from the `dotnet publish` output (this works from any OS).
+Releasing: bump the version in `Core.cs`, run `build.bat`, create a draft with
+`gh release create vX.Y.Z --draft ControllerBattery.exe`, then push the tag `vX.Y.Z`. The *build* workflow tests and
+builds the Linux and macOS versions and adds them to the draft; publish it when all files are there.
 
 ## License
 

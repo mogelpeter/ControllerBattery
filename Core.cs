@@ -289,7 +289,7 @@ namespace ControllerBattery
     // reported. A controller without a battery value yet gets a few more polls to deliver one.
     class ConnectWatcher
     {
-        const int MaxWaits = 3;
+        const int MaxWaits = 3, MaxProvisionalWaits = 10; // polls; the latter outlasts FreshConnection.SettleMs
         HashSet<string> known; // null before the first poll
         readonly Dictionary<string, int> waits = new Dictionary<string, int>();
 
@@ -307,16 +307,53 @@ namespace ControllerBattery
                 if (known.Contains(r.Key)) continue;
                 int n;
                 waits.TryGetValue(r.Key, out n);
-                if ((r.EffectivePercent < 0 || r.Provisional) && n < MaxWaits) { waits[r.Key] = n + 1; continue; }
+                if (r.Provisional ? n < MaxProvisionalWaits : r.EffectivePercent < 0 && n < MaxWaits) { waits[r.Key] = n + 1; continue; }
                 waits.Remove(r.Key);
                 known.Add(r.Key);
                 added.Add(r);
             }
             return added;
         }
+    }
 
-        public static string Title(Reading r) { return r.Name + " connected successfully."; }
-        public static string Text(Reading r) { return r.EffectivePercent < 0 ? "Battery level unknown" : r.BatteryText(); }
+    // One notification per controller and poll: connected, battery low, or both in one.
+    class Notice
+    {
+        public Reading Reading;
+        public bool Connected, Low;
+
+        public string Title { get { return Reading.Name + (Connected ? Low ? " connected, battery low" : " connected" : " battery low"); } }
+        public string Text { get { return Reading.EffectivePercent < 0 ? "Battery level unknown" : Reading.BatteryText(); } }
+
+        public static List<Notice> Collect(List<Reading> list, ConnectWatcher connects, LowBatteryAlert alert)
+        {
+            List<Reading> added = connects.Update(list);
+            var notices = new List<Notice>();
+            foreach (var r in list)
+            {
+                var n = new Notice { Reading = r, Connected = added.Contains(r), Low = !r.Provisional && alert.ShouldWarn(r) };
+                if (n.Connected || n.Low) notices.Add(n);
+            }
+            return notices;
+        }
+    }
+
+    // Xbox controllers report a placeholder (50 %) for about 5 s after connecting over Bluetooth. Until the connection
+    // has settled, a live value only counts if it fits the last level the system knows.
+    static class FreshConnection
+    {
+        public const int SettleMs = 10000;
+        const int Tolerance = 5;
+        public static bool Trust(int live, int known, long msSinceSeen)
+        {
+            return msSinceSeen >= SettleMs || Math.Abs(live - known) <= Tolerance;
+        }
+
+        // For systems that don't tell the last level: only the placeholder itself is suspicious.
+        public static bool IsPlaceholder(Reading r, long msSinceSeen)
+        {
+            return msSinceSeen < SettleMs && r.Percent == 50 && r.Name.IndexOf("xbox", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
     }
 
     // Newest GitHub release, parsed from the releases/latest API answer.

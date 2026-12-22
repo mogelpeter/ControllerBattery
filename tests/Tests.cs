@@ -265,9 +265,24 @@ static class Tests
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
+    static void OldCopies()
+    {
+        const string exe = @"C:\Users\a b\AppData\Local\Programs\ControllerBattery\ControllerBattery.exe";
+        Func<string, bool> old = c => OldCopy.IsStartedBy(c, exe);
+        Eq(false, old("\"" + exe + "\""), "installed copy");
+        Eq(false, old("\"" + exe.ToUpperInvariant() + "\" --x"), "installed copy, other case");
+        Eq(false, old(exe), "installed copy, unquoted with space");
+        Eq(true, old(@"""C:\Users\a b\source\ControllerBattery\ControllerBattery.exe"""), "old folder");
+        Eq(true, old(@"C:\Users\a b\Downloads\ControllerBattery (1).exe"), "download copy, unquoted");
+        Eq(true, old("ControllerBattery.exe"), "no folder");
+        Eq(false, old(@"""C:\tools\7z.exe"" a x.zip C:\old\ControllerBattery.exe"), "only an argument");
+        Eq(false, old(@"C:\ControllerBattery\other.exe"), "other program in our folder");
+        Eq(false, old(null) || old("") || old("\"\""), "empty");
+    }
+
     static int Main()
     {
-        Sony(); Voltage(); Smoothing(); Connecting(); Release(); Linux();
+        Sony(); Voltage(); Smoothing(); Connecting(); Release(); OldCopies(); Linux();
         Console.WriteLine(passed + " passed, " + failed + " failed");
         return failed == 0 ? 0 : 1;
     }

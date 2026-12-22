@@ -84,6 +84,9 @@ Linux and macOS: the app tells you about a new release and opens the download pa
 (to `%LOCALAPPDATA%\Programs\ControllerBattery`, with autostart). If an older version is installed, it offers to update
 it; if the same or a newer one is installed, it offers to start that instead.
 
+When the installed copy starts, it stops copies running from other folders and removes their autostart entries (scheduled
+tasks, startup shortcuts, Run key). Their files are not deleted.
+
 The app checks GitHub for a new release when it starts (and once a day) and shows a
 notification. Right-click the tray icon > *Update to x.y.z* downloads the new
 `ControllerBattery.exe`, checks its SHA-256, replaces itself and restarts. *Check for updates* checks on demand.

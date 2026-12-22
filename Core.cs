@@ -7,8 +7,8 @@ using System.Linq;
 using System.Reflection;
 using System.Text.RegularExpressions;
 
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace ControllerBattery
 {
@@ -48,6 +48,22 @@ namespace ControllerBattery
         }
 
         public string Describe() { return Name + " (" + Link + "): " + BatteryText(); }
+    }
+
+    // Recognises autostart commands of copies outside the install folder (the first versions had no installer).
+    static class OldCopy
+    {
+        static readonly Regex Program = new Regex(@"^\s*(?:""(?<p>[^""]+)""|(?<p>.+?\.exe)(?=\s|$))", RegexOptions.IgnoreCase);
+        static readonly Regex OwnName = new Regex(@"(^|[\\/])ControllerBattery[^\\/]*\.exe$", RegexOptions.IgnoreCase);
+
+        // Only looks at the program that is started, not at its arguments.
+        public static bool IsStartedBy(string command, string installedExe)
+        {
+            Match m = Program.Match(command ?? "");
+            if (!m.Success) return false;
+            string p = m.Groups["p"].Value;
+            return OwnName.IsMatch(p) && !string.Equals(p, installedExe, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     // Small persistent integer storage (registry on Windows, a text file elsewhere).

@@ -572,7 +572,7 @@ namespace ControllerBattery
 
     static class Autostart
     {
-        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", ValueName = "ControllerBattery";
+        public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", ValueName = "ControllerBattery";
 
         public static bool IsEnabled
         {
@@ -737,6 +737,119 @@ namespace ControllerBattery
                 MessageBox.Show("Install failed: " + e.Message + "\nRunning from here instead.", T, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
+        }
+    }
+
+    // Copies from before the installer can sit in any folder and be started by a scheduled task, a shortcut or the Run
+    // key. An old one that is running holds the single-instance mutex, so the installed copy would quit silently.
+    static class OldCopies
+    {
+        // Stops copies running from elsewhere. Returns false if one could not be stopped (e.g. it runs as administrator).
+        public static bool Stop(string installedExe)
+        {
+            bool ok = true;
+            var self = System.Diagnostics.Process.GetCurrentProcess();
+            foreach (var p in System.Diagnostics.Process.GetProcesses())
+                using (p)
+                {
+                    try
+                    {
+                        if (p.Id == self.Id || p.SessionId != self.SessionId) continue;
+                        if (!p.ProcessName.StartsWith("ControllerBattery", StringComparison.OrdinalIgnoreCase)) continue;
+                    }
+                    catch { continue; }
+                    try
+                    {
+                        if (string.Equals(p.MainModule.FileName, installedExe, StringComparison.OrdinalIgnoreCase)) continue;
+                        p.Kill();
+                        if (!p.WaitForExit(5000)) ok = false;
+                    }
+                    catch
+                    {
+                        try { if (!p.HasExited) ok = false; }
+                        catch { ok = false; }
+                    }
+                }
+            return ok;
+        }
+
+        // Removes their autostart entries; the files stay. Returns how many entries were changed.
+        public static int RemoveAutostart(string installedExe)
+        {
+            int n = 0;
+            try { n += CleanRunKey(installedExe); } catch { }
+            try { n += CleanStartupFolder(installedExe); } catch { }
+            try
+            {
+                dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+                service.Connect();
+                n += CleanTasks(service.GetFolder("\\"), installedExe);
+            }
+            catch { }
+            return n;
+        }
+
+        static bool IsOld(string command, string installedExe)
+        {
+            return OldCopy.IsStartedBy(Environment.ExpandEnvironmentVariables(command ?? ""), installedExe);
+        }
+
+        static int CleanRunKey(string installedExe)
+        {
+            int n = 0;
+            using (var k = Registry.CurrentUser.OpenSubKey(Autostart.RunKey, true))
+            {
+                if (k == null) return 0;
+                foreach (string name in k.GetValueNames())
+                {
+                    if (!IsOld(k.GetValue(name) as string, installedExe)) continue;
+                    if (name == Autostart.ValueName) Autostart.Set(true, installedExe);
+                    else k.DeleteValue(name, false);
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        static int CleanStartupFolder(string installedExe)
+        {
+            int n = 0;
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            foreach (string lnk in Directory.GetFiles(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "*.lnk"))
+            {
+                try
+                {
+                    string target = shell.CreateShortcut(lnk).TargetPath;
+                    if (!IsOld("\"" + target + "\"", installedExe)) continue;
+                    File.Delete(lnk);
+                    n++;
+                }
+                catch { }
+            }
+            return n;
+        }
+
+        static int CleanTasks(dynamic folder, string installedExe)
+        {
+            int n = 0;
+            foreach (dynamic task in folder.GetTasks(1)) // 1 = include hidden tasks
+            {
+                try
+                {
+                    dynamic actions = task.Definition.Actions;
+                    if (actions.Count != 1 || actions[1].Type != 0) continue; // 0 = start a program
+                    string path = actions[1].Path;
+                    if (!IsOld("\"" + (path ?? "").Trim('"', ' ') + "\"", installedExe)) continue;
+                    folder.DeleteTask(task.Name, 0);
+                    n++;
+                }
+                catch { } // created by an administrator: stays, but Stop() still ends what it starts
+            }
+            foreach (dynamic sub in folder.GetFolders(0))
+            {
+                try { n += CleanTasks(sub, installedExe); } catch { }
+            }
+            return n;
         }
     }
 
@@ -1218,6 +1331,15 @@ namespace ControllerBattery
             try { File.Delete(Application.ExecutablePath + ".new"); } catch { }
 
             if (args.Length == 0 && Installer.Run()) return 0;
+
+            if (string.Equals(Application.ExecutablePath, Installer.Exe, StringComparison.OrdinalIgnoreCase))
+            {
+                OldCopies.RemoveAutostart(Installer.Exe);
+                if (!OldCopies.Stop(Installer.Exe))
+                    MessageBox.Show("Another copy of ControllerBattery is running and could not be stopped, probably because it runs as administrator.\n\n" +
+                        "End it in Task Manager and remove its entry in Task Scheduler, then start ControllerBattery again.",
+                        "ControllerBattery", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
 
             bool created;
             using (new Mutex(true, @"Local\ControllerBattery", out created))

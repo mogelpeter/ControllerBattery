@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
     tags: ['v*']
+  workflow_dispatch: # build an existing tag again, e.g. when GitHub has no free Mac
+    inputs:
+      tag: { description: 'Tag with a draft release', required: true }
+      mac: { description: 'macOS runner', type: choice, options: [macos-15, macos-15-intel], default: macos-15 }
 permissions:
   contents: read
 jobs:
@@ -12,12 +16,13 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-24.04, main: linux-x64, other: linux-arm64 }
-          - { os: macos-15, main: osx-arm64, other: osx-x64 }
+          - { os: "${{ inputs.mac || 'macos-15' }}", main: osx-arm64, other: osx-x64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
       - name: Unit tests
         run: dotnet run --project tests
@@ -39,10 +44,11 @@ jobs:
             codesign --verify --strict run/$rid/ControllerBattery.app
             plutil -lint run/$rid/ControllerBattery.app/Contents/Info.plist
             vtool -show-build run/$rid/ControllerBattery.app/Contents/MacOS/ControllerBattery | grep minos
+            if [ "$(uname -m)-$rid" = x86_64-osx-arm64 ]; then echo "$rid: not started, this is an Intel Mac"; continue; fi
             sh unix/smoke.sh "$PWD/run/$rid/ControllerBattery.app/Contents/MacOS/ControllerBattery"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: ${{ matrix.main }}
           path: dist/*.tar.gz
@@ -52,7 +58,7 @@ jobs:
   # Only this job may write, and it runs no project code.
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -64,5 +70,5 @@ jobs:
       - name: Add to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" dist/*.tar.gz --repo "$GITHUB_REPOSITORY"
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release upload "$TAG" dist/*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
